@@ -57,9 +57,38 @@ def record(event, **fields):
         line = {"t": datetime.now().isoformat(timespec="seconds"), "e": event}
         line.update(fields)
         with PATH.open("a") as fh:
-            fh.write(json.dumps(line, separators=(",", ":")) + "\n")
+            fh.write(dumps([line]))
     except Exception:
         pass
+
+
+def dumps(events):
+    """Events as the file holds them: one compact JSON object per line."""
+    return "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in events)
+
+
+def parse(text, cutoff=None):
+    """The events in a metrics file's text, at or after `cutoff` if given.
+
+    An event is a JSON object with a text `e` and a text `t`, as record()
+    writes. Every reader indexes `e` and compares `t`. One line that is JSON
+    but not an event, such as a bare `42`, crashed `naru stats` for the
+    whole file, and a hand-edited number in `t` crashed `stats 7` and
+    `prune`.
+    """
+    out = []
+    for raw in text.splitlines():
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not (isinstance(d, dict) and isinstance(d.get("e"), str)
+                and isinstance(d.get("t"), str)):
+            continue
+        if cutoff and d["t"] < cutoff:
+            continue
+        out.append(d)
+    return out
 
 
 def read(days=None):
@@ -70,21 +99,43 @@ def read(days=None):
     if days is not None:
         from datetime import timedelta
 
-        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
-    out = []
-    for raw in PATH.read_text(errors="replace").splitlines():
         try:
-            d = json.loads(raw)
-        except ValueError:
-            continue
-        # Every reader indexes `e`. One line that is JSON but not an event,
-        # such as a bare `42`, used to crash `naru stats` for the whole file.
-        if not isinstance(d, dict) or not isinstance(d.get("e"), str):
-            continue
-        if cutoff and d.get("t", "") < cutoff:
-            continue
-        out.append(d)
-    return out
+            cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        except OverflowError:
+            cutoff = None  # before year 1: every event is newer
+    return parse(PATH.read_text(errors="replace"), cutoff)
+
+
+def kept(events, cutoff, limit):
+    """The events a trim keeps: the newest at or after `cutoff` that fit in
+    `limit` bytes together.
+
+    One pass from the newest end. Cutting a quarter from the oldest end
+    until the rest fit cut nothing below four events, so one event over the
+    limit looped forever.
+    """
+    keep, size = [], 0
+    for e in reversed([e for e in events if e["t"] >= cutoff]):
+        size += len(dumps([e]))
+        if size > limit:
+            break
+        keep.append(e)
+    return keep[::-1]
+
+
+def trim(cutoff):
+    """Rewrite the file with only the events kept() keeps.
+
+    `naru prune` is the one caller: record() used to trim in-line, which
+    raced across parallel hook processes and dropped new events. Returns the
+    number kept, or None when the file cannot be written.
+    """
+    keep = kept(read(), cutoff, MAX_BYTES)
+    try:
+        PATH.write_text(dumps(keep))
+    except OSError:
+        return None
+    return len(keep)
 
 
 def record_show(store_id, run_id, lo, hi):
@@ -136,7 +187,12 @@ def record_agent_context(run_id, turn, decision, model="custom"):
 
 
 def opened(store_id, run_id, lo, hi, days=None):
-    """True when one receipt covers the whole cited span."""
+    """True when one receipt in the file covers the whole cited span."""
+    return covers(read(days), store_id, run_id, lo, hi)
+
+
+def covers(events, store_id, run_id, lo, hi):
+    """True when one show receipt in `events` covers seq lo..hi of the run."""
     return any(
         e.get("e") == "show"
         and e.get("v") == 2
@@ -145,7 +201,7 @@ def opened(store_id, run_id, lo, hi, days=None):
         and type(e.get("lo")) is int
         and type(e.get("hi")) is int
         and e["lo"] <= lo <= hi <= e["hi"]
-        for e in read(days)
+        for e in events
     )
 
 
@@ -239,10 +295,14 @@ def _grouped_lines(calls, deliveries):
 
 
 def report(days=None, threshold=None):
-    """Human summary. Returns the lines so callers can test it."""
-    ev = read(days)
+    """Human summary of the file. Returns the lines so callers can test it."""
+    return summary(read(days), days, threshold, PATH)
+
+
+def summary(ev, days=None, threshold=None, path=None):
+    """Human summary of `ev`, the events of the last `days` days."""
     if not ev:
-        return [f"no metrics yet ({PATH})"]
+        return [f"no metrics yet ({path})"]
 
     calls = [e for e in ev if e["e"] == "hook"]
     spills = [e for e in calls if e.get("spilled")]
@@ -257,7 +317,7 @@ def report(days=None, threshold=None):
     saved = sum(e.get("chars", 0) - e.get("kept", 0) for e in spills)
     L = []
     win = f"last {days}d" if days else "all time"
-    L.append(f"naru observability ({win})   {PATH}")
+    L.append(f"naru observability ({win})   {path}")
     L.append("")
     L.append(f"  hook invocations   {len(calls):>7,}")
     L.append(
@@ -360,10 +420,17 @@ def demo():
     # Lines that are JSON but not events. Every reader gets them from read(),
     # so read() must drop them.
     with PATH.open("a") as fh:
-        fh.write('42\n[1]\n{"t":"2026-01-01T00:00:00"}\n{"e":7}\n')
+        fh.write('42\n[1]\n{"t":"2026-01-01T00:00:00"}\n{"e":7}\n'
+                 '{"e":"show","t":20261208}\n{"e":"show"}\n')
 
     ev = read()
     assert len(ev) == 12, ev
+    assert len(read(days=36500)) == 12, "a number in t crashed a dated read"
+    # A trim cuts from the oldest end, and one event over the limit goes too.
+    old, new = {"e": "x", "t": "2026-01-01"}, {"e": "x", "t": "2026-02-01"}
+    assert kept([old, new], "2026-01-15", 10**6) == [new]
+    assert kept([old, new], "2026-01-01", len(dumps([new]))) == [new]
+    assert kept([{"e": "x", "t": "2026-02-01", "big": "y" * 100}], "2026", 50) == []
     agent_events = [e for e in ev if e["e"] == "agent_context"]
     assert len(agent_events) == 1 and "prompt" not in agent_events[0]
     assert "SECRET-MUST-NOT-BE-RECORDED" not in json.dumps(agent_events[0])

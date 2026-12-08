@@ -38,3 +38,14 @@ simulation run against a backup copy, through `NARU_NOTES`, rewrote the real
 `~/AGENTS.md` with the simulated doc, because the copy carried the same file
 list. A row recorded before this column existed matches no store until
 `inject` writes that file again.
+
+## One begin marker, then one end marker
+
+A file holds a block only when it has exactly one begin marker followed by
+one end marker. On 2026-12-08 an audit found that a lone begin marker read as
+no block: `inject` appended a second block, and the next refresh split at the
+first marker and deleted the user's text between the two. Now `inject`
+refuses any other marker layout with exit 2, and a refresh stops updating
+such a file and says so on stderr. The splice also reads and writes without
+newline translation, so everything outside the markers stays byte for byte;
+it used to turn CRLF files into LF and trim trailing whitespace.

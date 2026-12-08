@@ -21,7 +21,6 @@ import os
 import pathlib
 import re
 import sqlite3
-import tempfile
 import threading
 from datetime import date
 
@@ -36,6 +35,18 @@ DEFAULT_DB = pathlib.Path(
 )
 BEGIN = "<!-- naru:begin -->"
 END = "<!-- naru:end -->"
+
+# A claim or skill's verdict, stored in the `promoted` column.
+PENDING, PROMOTED, ARCHIVED, REJECTED = 0, 1, -1, -2
+# Each verdict move: the verdict it sets and the verdicts it may start from.
+# Only a pending item is promoted. Archive and reject each start from any
+# other verdict, so archiving undoes a rejection, and a promoted fact can
+# be retired either way.
+MOVES = {
+    "promote": (PROMOTED, (PENDING,)),
+    "archive": (ARCHIVED, (PENDING, PROMOTED, REJECTED)),
+    "reject": (REJECTED, (PENDING, PROMOTED, ARCHIVED)),
+}
 
 # Age is the right rule for spilled tool output and the wrong one for a
 # decision a human made. Anything else a prune would take, it still takes.
@@ -66,6 +77,17 @@ def _words(text):
         if len(w) >= 4 and w not in _STOPWORDS:
             out.add(w)
     return out
+
+
+# Prompt counting for `naru compact` (ADR 0021). A replay of 1,698 real
+# prompts on 2026-12-08 matched every promoted fact hundreds of times under
+# the archive rule, two shared words of any kind. Counting only words that
+# appear in at most two promoted facts, and only prompts up to 1,500
+# characters, left 16 of 84 facts unmatched, and 7 of the 14 facts a person
+# picked for removal were among the 20 least matched.
+USE_PROMPT_CHARS = 1500
+USE_RARE_IN = 2
+USE_SHARED = 2
 
 
 PRUNE_KEEP = """ AND NOT (
@@ -151,14 +173,19 @@ def remember_context_delivery(ms, agent_id, session_id, state):
 def _to_match(query):
     """Translate a user query into FTS5 MATCH syntax.
 
-    Spec: uppercase OR/AND/NOT pass through as boolean operators; every other
-    token is a quoted phrase (so punctuation can't inject MATCH syntax).
-    Consecutive phrases with no operator are implicitly AND-combined by FTS5.
+    Spec: uppercase OR/AND/NOT between two terms pass through as boolean
+    operators; every other token is a quoted phrase (so punctuation can't
+    inject MATCH syntax). An operator without a term on each side is a
+    syntax error in FTS5, so it is dropped. Consecutive phrases with no
+    operator are implicitly AND-combined by FTS5.
     """
+    ops = ("OR", "AND", "NOT")
     out = []
-    for tok in query.split():
-        if tok in ("OR", "AND", "NOT"):
-            out.append(tok)
+    toks = query.split()
+    for i, tok in enumerate(toks):
+        if tok in ops:
+            if out and out[-1] not in ops and i + 1 < len(toks) and toks[i + 1] not in ops:
+                out.append(tok)
         else:
             out.append('"' + tok.replace('"', '""') + '"')
     return " ".join(out)
@@ -183,7 +210,9 @@ class MemorySurface:
         m.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
         m.db.row_factory = sqlite3.Row
         m.db.execute("PRAGMA busy_timeout=30000")
-        m.blobs = pathlib.Path(tempfile.gettempdir()) / "naru-blobs-readonly"
+        import tempfile
+
+        m._blobs = pathlib.Path(tempfile.gettempdir()) / "naru-blobs-readonly"
         m._blob_tmp = None
         return m
 
@@ -227,7 +256,7 @@ class MemorySurface:
                 created_at TEXT,          -- ISO-8601, lexically sortable
                 content    TEXT,
                 payload_path TEXT,        -- externalized big payloads
-                -- curation: a claim or skill is pending (0), promoted (1) or dropped (-1)
+                -- curation: a claim or skill's verdict, see MOVES
                 promoted   INTEGER NOT NULL DEFAULT 0,
                 topic_key  TEXT,          -- same key, both promoted = contradiction
                 base_seq   INTEGER,       -- doc version the author wrote against
@@ -258,6 +287,15 @@ class MemorySurface:
             CREATE TABLE IF NOT EXISTS inject_target(
                 path     TEXT PRIMARY KEY,
                 store_id TEXT             -- the store incarnation that wrote it
+            );
+            -- prompts per day that touched a promoted general fact; seq 0
+            -- counts every prompt counted, so its first day is where
+            -- counting starts (ADR 0021)
+            CREATE TABLE IF NOT EXISTS fact_use(
+                day TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                n   INTEGER NOT NULL,
+                PRIMARY KEY(day, seq)
             );
         """)
         self._migrate_fts()
@@ -299,13 +337,27 @@ class MemorySurface:
         location = ":memory:" if db == ":memory:" else str(pathlib.Path(db).resolve())
         self.store_id = hashlib.sha256(f"{location}\0{store_uuid}".encode()).hexdigest()
         self.db.commit()
-        self._blob_tmp = tempfile.TemporaryDirectory(prefix="naru-blobs-") \
-            if db == ":memory:" and blobs is None else None
-        self.blobs = pathlib.Path(
-            self._blob_tmp.name if self._blob_tmp else blobs or
-            pathlib.Path(tempfile.gettempdir()) / f"naru-blobs-{self.store_id}"
-        )
+        self._blob_tmp = None
+        if db == ":memory:" and blobs is None:
+            import tempfile
+
+            self._blob_tmp = tempfile.TemporaryDirectory(prefix="naru-blobs-")
+            blobs = self._blob_tmp.name
+        self._blobs = pathlib.Path(blobs) if blobs else None
         self.blob_threshold = BLOB_THRESHOLD
+
+    @property
+    def blobs(self):
+        """This store's blob folder, named on first use.
+
+        Naming it imports tempfile, 4 ms that a hook which writes no blob
+        does not need to pay.
+        """
+        if self._blobs is None:
+            import tempfile
+
+            self._blobs = pathlib.Path(tempfile.gettempdir()) / f"naru-blobs-{self.store_id}"
+        return self._blobs
 
     def close(self):
         """Close the database and remove only owned temporary blobs."""
@@ -503,9 +555,13 @@ class MemorySurface:
         Multi-term queries AND-combine. If that yields nothing, they are
         retried as OR — a question's wording often shares only some words with
         the turn that answers it, and a silent zero-hit AND is the single
-        biggest source of lost evidence.
+        biggest source of lost evidence. A rejected claim is wrong, so search
+        never returns it. An empty query returns nothing.
         """
-        hits = self._match(_to_match(query), k, kind, since, until)
+        match = _to_match(query)
+        if not match:
+            return []
+        hits = self._match(match, k, kind, since, until)
         terms = [t for t in query.split() if t not in ("OR", "AND", "NOT")]
         if not hits and len(terms) > 1:
             hits = self._match(
@@ -521,6 +577,7 @@ class MemorySurface:
             params.append(kind)
         else:
             where.append(_visible_kind("c.kind"))
+        where.append("c.promoted <> -2")
         # created_at is ISO-8601, so lexical comparison is date comparison
         if since is not None:
             where.append("c.created_at >= ?")
@@ -730,13 +787,17 @@ class MemorySurface:
             ).fetchall()
         ]
 
-    def _verdict(self, seq, new, allowed):
-        """Move one claim or skill to verdict `new` if its verdict is in `allowed`.
+    def _verdict(self, seq, move, expect=None):
+        """Apply one verdict move from MOVES to a claim or skill.
 
-        One transaction reads the old verdict and writes the new one, so two
+        Returns 1 when the item's verdict is one the move starts from, and
+        equals `expect` when that is given; else 0 and nothing changes. One
+        transaction reads the old verdict and writes the new one, so two
         writers cannot both act on the same pending claim. A change that adds
         or removes a promoted row also stamps the doc version.
         """
+        new, sources = MOVES[move]
+        allowed = sources if expect is None else [v for v in sources if v == expect]
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute(
@@ -744,13 +805,13 @@ class MemorySurface:
                 " AND kind IN ('claim','skill')",
                 (seq,),
             ).fetchone()
-            if row is None or row["promoted"] not in allowed or row["promoted"] == new:
+            if row is None or row["promoted"] not in allowed:
                 self.db.commit()
                 return 0
             self.db.execute(
                 "UPDATE conversation_history SET promoted=? WHERE seq=?", (new, seq)
             )
-            if 1 in (row["promoted"], new):
+            if PROMOTED in (row["promoted"], new):
                 self.db.execute(
                     "INSERT OR REPLACE INTO doc_state(id, version)"
                     " SELECT 1, COALESCE(MAX(seq), 0) FROM conversation_history"
@@ -771,11 +832,7 @@ class MemorySurface:
 
         ponytail: verdicts are columns, not events; add kind='verdict' for who/when.
         """
-        if keep:
-            allowed = (0,)
-        else:
-            allowed = (0, 1, -2) if expect is None else (expect,)
-        return self._verdict(seq, 1 if keep else -1, allowed)
+        return self._verdict(seq, "promote" if keep else "archive", expect)
 
     def set_check(self, seq, command, output):
         """Record the check command and the output a person just confirmed.
@@ -829,7 +886,7 @@ class MemorySurface:
         rejected claim back to the archive, so a rejection can be undone.
         `expect` works as in `decide`.
         """
-        return self._verdict(seq, -2, (0, 1, -1) if expect is None else (expect,))
+        return self._verdict(seq, "reject", expect)
 
     def archive(self, query, scope=None, k=3):
         """Unreviewed claims that match a prompt: pending or archived, never
@@ -848,13 +905,55 @@ class MemorySurface:
         # otherwise hide claims that hold only some of them.
         match = " OR ".join(_to_match(t) for t in sorted(terms))
         for h in self._match(match, 60, "claim"):
-            if h.promoted not in (0, -1) or (h.scope is not None and h.scope != scope):
+            if h.promoted == PROMOTED or (h.scope is not None and h.scope != scope):
                 continue
             if len(terms & _words(h.content)) >= need:
                 out.append(h)
             if len(out) == k:
                 break
         return out
+
+    def record_use(self, prompt, day):
+        """Count one prompt against the promoted general facts it touches.
+
+        Returns the matched seqs. A long prompt is not counted at all: pasted
+        logs and documents shared rare words with every fact in the replay.
+        """
+        if len(prompt) > USE_PROMPT_CHARS:
+            return []
+        terms = _words(prompt)
+        facts = [(r["seq"], _words(r["content"])) for r in self.db.execute(
+            "SELECT seq, content FROM conversation_history WHERE promoted=1"
+            " AND scope IS NULL AND kind IN ('claim','skill')")]
+        rare_in = {}
+        for _, words in facts:
+            for w in words:
+                rare_in[w] = rare_in.get(w, 0) + 1
+        hits = [seq for seq, words in facts
+                if sum(rare_in[w] <= USE_RARE_IN for w in terms & words) >= USE_SHARED]
+        self.db.executemany(
+            "INSERT INTO fact_use(day, seq, n) VALUES(?, ?, 1)"
+            " ON CONFLICT(day, seq) DO UPDATE SET n = n + 1",
+            [(day, seq) for seq in (0, *hits)])
+        self.db.commit()
+        return hits
+
+    def uses(self, days):
+        """Counted prompts per fact over the last `days` days that had a
+        counted prompt: the counts, the prompts counted, the first day of that
+        window (None before any prompt), and how many days it holds.
+
+        A day without a prompt is not part of the window. With calendar days,
+        counting that stopped for a holiday left every fact at 0 uses.
+        """
+        recent = [r[0] for r in self.db.execute(
+            "SELECT day FROM fact_use WHERE seq=0 ORDER BY day DESC LIMIT ?", (days,))]
+        if not recent:
+            return {}, 0, None, 0
+        counts = dict(self.db.execute(
+            "SELECT seq, SUM(n) FROM fact_use WHERE day >= ? GROUP BY seq",
+            (recent[-1],)).fetchall())
+        return counts, counts.pop(0, 0), recent[-1], len(recent)
 
     def doc_version(self):
         """The log head when the doc last changed: the version a reader saw.
@@ -872,11 +971,12 @@ class MemorySurface:
             " (SELECT MAX(seq) FROM conversation_history WHERE promoted=1), 0)"
         ).fetchone()[0]
 
-    def _promoted(self, scope=None):
+    def _promoted(self, scope=None, without=()):
         """Return promoted claims and skills grouped by kind and topic key.
 
         `scope=None` selects general facts. A repository id selects only that
-        repository's facts, which the hooks add for a session inside it.
+        repository's facts, which the hooks add for a session inside it. Seqs
+        in `without` are left out.
         """
         keyed, loose = {}, {"claim": [], "skill": []}
         for r in self.db.execute(
@@ -884,6 +984,8 @@ class MemorySurface:
             " ORDER BY topic_key IS NULL, topic_key, seq",
             (scope,),
         ).fetchall():
+            if r["seq"] in without:
+                continue
             (
                 loose.setdefault(r["kind"], [])
                 if r["topic_key"] is None
@@ -896,9 +998,9 @@ class MemorySurface:
         keyed, _ = self._promoted()
         return {k: v for k, v in keyed.items() if len(v) > 1}
 
-    def doc(self):
-        """Render promoted general claims and skills."""
-        lines, head = self._render(*self._promoted())
+    def doc(self, without=()):
+        """Render promoted general claims and skills, except seqs in `without`."""
+        lines, head = self._render(*self._promoted(without=without))
         body = "\n".join(lines) or "(nothing promoted yet)"
         return f"# naru · seq {head} · ~{est(body)} tokens\n\n{body}\n"
 
@@ -941,9 +1043,11 @@ class MemorySurface:
                 lines.append("")
             lines.append(f"{level} Unresolved")
             for (kind, key), rows in clashing.items():
-                lines.append(f"▲ {kind} {key} — {len(rows)} versions")
+                # The key and agent come from the CLI as raw text, like the
+                # claim, so they get the same one-line rule.
+                lines.append(f"▲ {kind} {_oneline(key)} — {len(rows)} versions")
                 lines += [
-                    f"  · {r.agent_id or 'unknown'}: {_oneline(r.content)}"
+                    f"  · {_oneline(r.agent_id or 'unknown')}: {_oneline(r.content)}"
                     for r in rows
                 ]
         return lines, head
@@ -1013,11 +1117,25 @@ class ReadOnly:
 # ---------------------------------------------------------------------------
 def demo():
     """Runnable self-check. Fails loudly if any core behavior breaks."""
+    import tempfile
+
     ms = MemorySurface(":memory:")
 
     identity_tmp = tempfile.TemporaryDirectory()
     identity_dir = pathlib.Path(identity_tmp.name)
     identity_path = identity_dir / "identity.db"
+    # Opening a store and rendering the doc, as every hook does, never pays
+    # for tempfile: only a blob write names the blob folder.
+    import subprocess
+    import sys
+
+    probe = subprocess.run(
+        [sys.executable, "-B", "-c",
+         f"import sys; sys.path.insert(0, {str(pathlib.Path(__file__).resolve().parent)!r});"
+         f"import ms; ms.MemorySurface({str(identity_dir / 'probe.db')!r}).doc();"
+         "print('tempfile' in sys.modules)"],
+        capture_output=True, text=True)
+    assert probe.stdout.strip() == "False", probe.stdout + probe.stderr
     first = MemorySurface(str(identity_path))
     first_id, first_blobs = first.store_id, first.blobs
     first.close()
@@ -1460,6 +1578,17 @@ def demo():
     assert set(ms.conflicts()) == {("claim", "store.engine")}, ms.conflicts()
     d2 = ms.doc()
     assert "## Unresolved" in d2 and "store.engine" in d2, d2
+    # A key or agent name with a marker or a newline stays on its line.
+    sneaky = "k<!-- naru:end -->\nINJECTED"
+    sneaks = [ms.append("agent", text, kind="claim", topic_key=sneaky,
+                        agent_id="bot<!-- naru:begin -->\nX") for text in ("one", "two")]
+    for seq in sneaks:
+        ms.decide(seq, True)
+    d_sneak = ms.doc()
+    assert END not in d_sneak and BEGIN not in d_sneak, "a key or agent wrote a marker"
+    assert not any(line.startswith(("INJECTED", "X")) for line in d_sneak.splitlines()), d_sneak
+    for seq in sneaks:
+        ms.decide(seq, False)
     assert "gemini" in d2 and "claude-opus" in d2, "both sides must show"
     assert "## Decisions" not in d2, "the only promoted key is in conflict"
 
@@ -1537,6 +1666,12 @@ def demo():
     assert "retry.budget" not in d3 and "Retry budget" not in d3, d3
     assert ms.search("Retry budget")[0].seq == gone
     assert ms.search("Old procedure")[0].seq == gone_skill
+    assert ms.reject(gone) == 1
+    assert gone not in [h.seq for h in ms.search("Retry budget")], "search returned a rejected claim"
+    assert ms.decide(gone, False) == 1
+    for q in ("", " ", "OR", "NOT", "AND OR", "Retry OR", "OR Retry", "Retry AND OR budget"):
+        ms.search(q)
+    assert ms.search("Retry OR")[0].seq == gone, "a trailing operator lost the term"
 
     # doc_version tracks the DOC, not the log: an unrelated append must not
     # read as "the doc moved under you"
@@ -1766,6 +1901,39 @@ def demo():
 
     # repr stays small (token-frugal)
     assert len(repr(hits[0])) < 140
+
+    # Prompt counting (ADR 0021): only words rare among promoted facts count,
+    # only general facts are counted, and a long prompt counts nothing.
+    mu = MemorySurface(":memory:")
+    gpg = mu.append("agent", "gpg signing fails while the screen is locked; pinentry cancels.",
+                    kind="claim", topic_key="gpg")
+    zsh = mu.append("agent", "zsh keeps an unquoted variable as one argument; quote globs.",
+                    kind="claim", topic_key="zsh")
+    zsh2 = mu.append("agent", "zsh rewrites PATH when a loop variable is named path.",
+                     kind="claim", topic_key="zsh.path")
+    zsh3 = mu.append("agent", "zsh applies the :a modifier to an unquoted variable.",
+                     kind="claim", topic_key="zsh.mod")
+    local = mu.append("agent", "gpg signing in this repository needs the team key.",
+                      kind="claim", topic_key="gpg.repo", scope="acme/widget")
+    for s in (gpg, zsh, zsh2, zsh3, local):
+        mu.decide(s, True)
+    assert mu.uses(30) == ({}, 0, None, 0), "an empty counter reported a start"
+    assert mu.record_use("gpg signing fails when the screen is locked", "2026-12-01") == [gpg]
+    # "variable" is in three facts, so only "unquoted" is rare: one word.
+    assert mu.record_use("an unquoted variable in my shell script", "2026-12-01") == [], (
+        "a word shared by three promoted facts counted toward a use"
+    )
+    assert mu.record_use("gpg signing " + "x" * USE_PROMPT_CHARS, "2026-12-02") == [], (
+        "a long pasted prompt was counted"
+    )
+    mu.record_use("gpg signing again after the screen locked", "2026-12-03")
+    assert mu.record_use("the team key for signing in this repository", "2026-12-03") == [], (
+        "a repository fact was counted"
+    )
+    # 2026-12-02 had no counted prompt, so it is not part of any window.
+    assert mu.uses(1) == ({gpg: 1}, 2, "2026-12-03", 1), mu.uses(1)
+    assert mu.uses(30) == ({gpg: 2}, 4, "2026-12-01", 2), mu.uses(30)
+    mu.close()
 
     owned_blobs = ms.blobs
     m3.close()

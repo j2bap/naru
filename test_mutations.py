@@ -91,10 +91,10 @@ MUTATIONS = ISOLATION_MUTATIONS + [
         "        if False:\n",
     ),
     (
-        "archive search surfaces rejected claims",
+        "archive search surfaces promoted facts",
         "ms.py",
-        "            if h.promoted not in (0, -1) or",
-        "            if h.promoted == 1 or",
+        "            if h.promoted == PROMOTED or",
+        "            if False or",
     ),
     (
         "archive search surfaces another repository's claims",
@@ -123,8 +123,32 @@ MUTATIONS = ISOLATION_MUTATIONS + [
     (
         "a rejection cannot be undone",
         "ms.py",
-        "allowed = (0, 1, -2) if expect is None else (expect,)",
-        "allowed = (0, 1) if expect is None else (expect,)",
+        '    "archive": (ARCHIVED, (PENDING, PROMOTED, REJECTED)),',
+        '    "archive": (ARCHIVED, (PENDING, PROMOTED)),',
+    ),
+    (
+        "archiving an archived item reports a change",
+        "ms.py",
+        '    "archive": (ARCHIVED, (PENDING, PROMOTED, REJECTED)),',
+        '    "archive": (ARCHIVED, (PENDING, PROMOTED, REJECTED, ARCHIVED)),',
+    ),
+    (
+        "promote moves an item that is not pending",
+        "ms.py",
+        '    "promote": (PROMOTED, (PENDING,)),',
+        '    "promote": (PROMOTED, (PENDING, ARCHIVED, PROMOTED)),',
+    ),
+    (
+        "rejecting a rejected item reports a change",
+        "ms.py",
+        '    "reject": (REJECTED, (PENDING, PROMOTED, ARCHIVED)),',
+        '    "reject": (REJECTED, (PENDING, PROMOTED, ARCHIVED, REJECTED)),',
+    ),
+    (
+        "a promoted fact cannot be rejected",
+        "ms.py",
+        '    "reject": (REJECTED, (PENDING, PROMOTED, ARCHIVED)),',
+        '    "reject": (REJECTED, (PENDING, ARCHIVED)),',
     ),
     (
         "the prompt hook skips the archive",
@@ -153,8 +177,20 @@ MUTATIONS = ISOLATION_MUTATIONS + [
     (
         "a changed check output goes unnoticed",
         "naru.py",
-        "if (now := _run_check(r.check_cmd)) != r.check_out]",
-        "if (now := _run_check(r.check_cmd)) is None]",
+        '    return "confirmed" if now == confirmed else "changed"\n',
+        '    return "confirmed"\n',
+    ),
+    (
+        "a failing check leaves the inbox once it has a baseline",
+        "naru.py",
+        '    if not ok:\n        return "failing"\n',
+        "",
+    ),
+    (
+        "keep stores a failed check as the baseline",
+        "naru.py",
+        '        if state == "failing":\n            return "kept; the check failed',
+        '        if False:\n            return "kept; the check failed',
     ),
     (
         "keeping a stale fact does not confirm the new output",
@@ -201,8 +237,26 @@ MUTATIONS = ISOLATION_MUTATIONS + [
     (
         "markers in the wrong order crash a saved decision",
         "naru.py",
-        "    return BEGIN in text and END in text.split(BEGIN, 1)[1]\n",
-        "    return BEGIN in text and END in text\n",
+        "    if begins != 1 or ends != 1 or end < start:\n",
+        "    if begins != 1 or ends != 1:\n",
+    ),
+    (
+        "a stray begin marker reads as the block start",
+        "naru.py",
+        "    if begins != 1 or ends != 1 or end < start:\n",
+        "    if ends != 1 or end < start:\n",
+    ),
+    (
+        "splice translates the file's line endings",
+        "naru.py",
+        "        with open(p, newline=\"\") as f:\n            old = f.read()\n",
+        "        with open(p) as f:\n            old = f.read()\n",
+    ),
+    (
+        "splice trims whitespace the user wrote",
+        "naru.py",
+        "        new = (old + sep if old.strip() else old) + block + \"\\n\"\n",
+        "        new = (old.rstrip() + \"\\n\\n\" if old.strip() else \"\") + block + \"\\n\"\n",
     ),
     (
         "one unwritable inject file stops a decision",
@@ -213,19 +267,19 @@ MUTATIONS = ISOLATION_MUTATIONS + [
     (
         "retiring a fact leaves the doc version unchanged",
         "ms.py",
-        '            if 1 in (row["promoted"], new):\n',
-        "            if new == 1:\n",
+        '            if PROMOTED in (row["promoted"], new):\n',
+        "            if new == PROMOTED:\n",
     ),
     (
         "the doc version is never stamped",
         "ms.py",
-        '            if 1 in (row["promoted"], new):\n',
+        '            if PROMOTED in (row["promoted"], new):\n',
         "            if False:\n",
     ),
     (
         "archiving a pending claim moves the doc version",
         "ms.py",
-        '            if 1 in (row["promoted"], new):\n',
+        '            if PROMOTED in (row["promoted"], new):\n',
         "            if True:\n",
     ),
     (
@@ -241,16 +295,10 @@ MUTATIONS = ISOLATION_MUTATIONS + [
         "            \" AND kind IN ('claim','skill')\",\n",
     ),
     (
-        "an archive ignores the verdict its caller saw",
+        "a verdict move ignores the verdict its caller saw",
         "ms.py",
-        "allowed = (0, 1, -2) if expect is None else (expect,)",
-        "allowed = (0, 1, -2)",
-    ),
-    (
-        "a reject ignores the verdict its caller saw",
-        "ms.py",
-        "(0, 1, -1) if expect is None else (expect,)",
-        "(0, 1, -1)",
+        "        allowed = sources if expect is None else [v for v in sources if v == expect]\n",
+        "        allowed = sources\n",
     ),
     (
         'K1: a child death between cells is respawned in silence',
@@ -513,8 +561,39 @@ MUTATIONS = ISOLATION_MUTATIONS + [
     (
         'a metrics line that is not an event reaches the readers',
         'metrics.py',
-        '        if not isinstance(d, dict) or not isinstance(d.get("e"), str):\n            continue',
-        '        if False:\n            continue',
+        '        if not (isinstance(d, dict) and isinstance(d.get("e"), str)\n'
+        '                and isinstance(d.get("t"), str)):\n            continue',
+        '        if not isinstance(d, dict):\n            continue',
+    ),
+    (
+        'a number in a metrics time crashes a dated read',
+        'metrics.py',
+        '                and isinstance(d.get("t"), str)):\n',
+        '                ):\n',
+    ),
+    (
+        'a claim cites a span whose start is after its end',
+        'naru.py',
+        '        if lo is None or lo > hi:\n',
+        '        if lo is None:\n',
+    ),
+    (
+        'compact plans from a per-line estimate',
+        'naru.py',
+        '        size = len(ms.doc(without={r.seq for r, _ in plan}))\n',
+        '        size -= len(_oneline(row.content)) + 3\n',
+    ),
+    (
+        'a metrics trim keeps the oldest events',
+        'metrics.py',
+        '    for e in reversed([e for e in events if e["t"] >= cutoff]):\n',
+        '    for e in [e for e in events if e["t"] >= cutoff]:\n',
+    ),
+    (
+        'a metrics trim ignores the size limit',
+        'metrics.py',
+        '        if size > limit:\n            break\n',
+        '',
     ),
     (
         'a slice of a large spill leaves no reopen event',
@@ -867,14 +946,14 @@ MUTATIONS = ISOLATION_MUTATIONS + [
     (
         "claim accepts any length",
         "naru.py",
-        "        if size > CLAIM_BYTES:\n",
-        "        if False:\n",
+        "    if size > CLAIM_BYTES:\n",
+        "    if False:\n",
     ),
     (
         "claim limit counts characters",
         "naru.py",
-        "        size = len(text.encode())\n",
-        "        size = len(text)\n",
+        "    size = len(text.encode())\n",
+        "    size = len(text)\n",
     ),
     (
         "show ignores its output budget",
@@ -1159,8 +1238,8 @@ MUTATIONS = ISOLATION_MUTATIONS + [
     (
         "failed floor calls report a measured value",
         "backend.py",
-        "if not result or failed or not b.usage.calls:",
-        "if not b.usage.calls:",
+        "if not result or failed or not b.usage.billed_input:",
+        "if not b.usage.billed_input:",
     ),
     (
         "later failures discard known answer usage",
@@ -1562,6 +1641,150 @@ MUTATIONS = ISOLATION_MUTATIONS + [
             "            and not row[\"naru\"][\"usage\"][\"errors\"]"
         ),
         "            if True",
+    ),
+    (
+        "a long pasted prompt counts as a fact use",
+        "ms.py",
+        "        if len(prompt) > USE_PROMPT_CHARS:\n            return []\n",
+        "",
+    ),
+    (
+        "common words count toward a fact use",
+        "ms.py",
+        "rare_in[w] <= USE_RARE_IN",
+        "rare_in[w] > 0",
+    ),
+    (
+        "repository facts are counted as uses",
+        "ms.py",
+        "            \" AND scope IS NULL AND kind IN ('claim','skill')\")]\n        rare_in",
+        "            \" AND kind IN ('claim','skill')\")]\n        rare_in",
+    ),
+    (
+        "the prompt hook does not count uses",
+        "naru.py",
+        '            ms.record_use(event["prompt"], datetime.now().date().isoformat())',
+        "            pass",
+    ),
+    (
+        "compact ranks by length instead of use",
+        "naru.py",
+        "key=lambda r: (counts.get(r.seq, 0), -len(r.content), r.seq)",
+        "key=lambda r: (-len(r.content), r.seq)",
+    ),
+    (
+        "compact judges a fact newer than the window",
+        "naru.py",
+        '\n        if (r.created_at or "")[:10] <= since]',
+        "]",
+    ),
+    (
+        "compact applies before counting covers the window",
+        "naru.py",
+        "        if not ready:\n            print(f\"--apply refused",
+        "        if False:\n            print(f\"--apply refused",
+    ),
+    (
+        "compact rejects instead of archiving",
+        "naru.py",
+        "if uses == 0 and _decide(ms, r.seq, False, expect=1)]",
+        "if uses == 0 and _reject(ms, r.seq, expect=1)]",
+    ),
+    (
+        "compact counts a holiday as days of evidence",
+        "naru.py",
+        "    ready = days >= USE_DAYS\n",
+        "    ready = days > 0\n",
+    ),
+    (
+        "the use window ignores its day limit",
+        "ms.py",
+        '"SELECT day FROM fact_use WHERE seq=0 ORDER BY day DESC LIMIT ?", (days,))]',
+        '"SELECT day FROM fact_use WHERE seq=0 ORDER BY day DESC")]',
+    ),
+    (
+        "an automatic compact archives a used fact",
+        "naru.py",
+        "if uses == 0 and _decide(ms, r.seq, False, expect=1)]",
+        "if _decide(ms, r.seq, False, expect=1)]",
+    ),
+    (
+        "an automatic compact leaves no record",
+        "naru.py",
+        '        metrics.record("compact", archived=done, budget=budget, before=size, after=now)\n',
+        "",
+    ),
+    (
+        "search returns rejected claims",
+        "ms.py",
+        '        where.append("c.promoted <> -2")\n',
+        "",
+    ),
+    (
+        "a dangling search operator reaches FTS5",
+        "ms.py",
+        "            if out and out[-1] not in ops and i + 1 < len(toks) and toks[i + 1] not in ops:\n",
+        "            if True:\n",
+    ),
+    (
+        "an empty search reaches FTS5",
+        "ms.py",
+        "        if not match:\n            return []\n",
+        "",
+    ),
+    (
+        "a worktree's .git file is ignored",
+        "naru.py",
+        "        if dot.is_file():\n            text = dot.read_text()",
+        "        if False:\n            text = dot.read_text()",
+    ),
+    (
+        "a worktree's commondir is ignored",
+        "naru.py",
+        "            if common.is_file():\n",
+        "            if False:\n",
+    ),
+    (
+        "any remote section supplies the origin url",
+        "naru.py",
+        """            section = re.fullmatch(r'\\[\\s*remote\\s+"origin"\\s*\\]', s, re.I) is not None\n""",
+        """            section = "remote" in s.lower()\n""",
+    ),
+    (
+        "a quoted origin url keeps its quotes",
+        "naru.py",
+        """            return value[1:-1] if value[:1] == value[-1:] == '"' else value\n""",
+        """            return value\n""",
+    ),
+    (
+        "an inline config comment stays in the url",
+        "naru.py",
+        '            value = re.split(r"\\s[#;]", m.group(1))[0].strip()\n',
+        "            value = m.group(1).strip()\n",
+    ),
+    (
+        "the hook imports subprocess again",
+        "naru.py",
+        "import pathlib\nimport re\n",
+        "import pathlib\nimport re\nimport subprocess\n",
+    ),
+    (
+        "opening a store imports tempfile again",
+        "ms.py",
+        "import sqlite3\nimport threading\n",
+        "import sqlite3\nimport tempfile\nimport threading\n",
+    ),
+    (
+        "an unresolved key is printed raw",
+        "ms.py",
+        'lines.append(f"▲ {kind} {_oneline(key)} — {len(rows)} versions")',
+        'lines.append(f"▲ {kind} {key} — {len(rows)} versions")',
+    ),
+    (
+        "an unresolved agent name is printed raw",
+        "ms.py",
+        "{_oneline(r.agent_id or 'unknown')}",
+        "{r.agent_id or 'unknown'}",
     ),
 ]
 

@@ -32,6 +32,7 @@ pointing it at an AGENTS.md you maintain by hand is safe.
     naru prune [days] [--dry-run]   # default 30; deletes older rows + index
     naru gc                          # remove this store's orphaned blobs
     naru stats [days]                # spill/recovery observability
+    naru compact [--budget CHARS] [--apply]   # archive the least-used facts until the doc fits
 
 Harness-agnostic by construction: anything that can run a shell command can
 both write proposals and read the doc. `inject` targets the context file the
@@ -61,8 +62,7 @@ import io
 import json
 import os
 import pathlib
-import shlex
-import subprocess
+import re
 from datetime import datetime, timedelta
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -72,6 +72,7 @@ from ms import (
     DEFAULT_DB,
     END,
     MemorySurface,
+    _oneline,
     context_delivery,
     remember_context_delivery,
 )
@@ -112,14 +113,70 @@ def _opt(args, name, default=None):
     return val
 
 
-def _has_block(text):
-    """True when `text` holds a begin marker with an end marker after it.
+def _claim_values(cmd, text, run, source, base):
+    """Check a claim's own values. Returns (lo, hi, base_seq).
 
-    Both markers in the wrong order is not a block. `_splice` split on the
-    begin marker and then found no end marker after it, so a promotion saved
-    its verdict and then died before it rewrote any file.
+    lo and hi are the cited span, or None without --source; base_seq is None
+    without --base. Raises ValueError with the message to print. The checks
+    that need the store, the receipt and the doc version, stay with the caller.
     """
-    return BEGIN in text and END in text.split(BEGIN, 1)[1]
+    if not text:
+        raise ValueError(f'need text: naru {cmd} "<text>" [--key k]')
+    size = len(text.encode())
+    if size > CLAIM_BYTES:
+        raise ValueError(
+            f"too long: {size} bytes, limit {CLAIM_BYTES}. State one lasting"
+            " fact and compress it. Accented characters cost 2 bytes.")
+    if bool(run) != bool(source):
+        raise ValueError("--run and --source LO:HI must be used together")
+    lo = hi = base_seq = None
+    if source:
+        try:
+            lo, hi = (int(x) for x in source.split(":", 1))
+        except ValueError:
+            lo = hi = None
+        if lo is None or lo > hi:
+            raise ValueError("--source must be LO:HI with LO <= HI")
+    if base:
+        try:
+            base_seq = int(base)
+        except ValueError:
+            raise ValueError("--base must be an integer") from None
+    return lo, hi, base_seq
+
+
+MARKER_RULE = "needs exactly one begin marker followed by one end marker"
+
+
+class MarkerError(Exception):
+    """A file's markers break MARKER_RULE. Not a ValueError: a file that is
+    not UTF-8 raises UnicodeDecodeError, a ValueError, for another reason."""
+
+
+def _block_span(text):
+    """The doc block's (start, end) offsets in `text`, or None without markers.
+
+    Any other marker layout raises MarkerError. A lone begin marker used to
+    read as no block, so inject appended a second one, and the next refresh
+    split at the first marker and deleted the user's text between the two.
+    Markers in the wrong order made a promotion save its verdict and then die
+    before it rewrote any file.
+    """
+    begins, ends = text.count(BEGIN), text.count(END)
+    if not begins and not ends:
+        return None
+    start, end = text.find(BEGIN), text.find(END)
+    if begins != 1 or ends != 1 or end < start:
+        raise MarkerError(MARKER_RULE)
+    return start, end + len(END)
+
+
+def _has_block(text):
+    """True when `text` holds exactly one begin marker, then one end marker."""
+    try:
+        return _block_span(text) is not None
+    except MarkerError:
+        return False
 
 
 def _splice(path, text):
@@ -128,28 +185,27 @@ def _splice(path, text):
     `naru inject AGENTS.md` names a file the user wrote and maintains. A plain
     write_text() silently destroys it — the documented happy path was a data
     loss bug. Existing markers are replaced in place; a file without them keeps
-    everything it had and gains a marked block at the end.
+    everything it had and gains a marked block at the end. Everything outside
+    the markers stays byte for byte: the file is read and written without
+    newline translation, which turned CRLF files into LF. A file whose
+    markers break the rule raises MarkerError and is not written.
     """
-    block = f"{BEGIN}\n{text.rstrip()}\n{END}\n"
+    block = f"{BEGIN}\n{text.rstrip()}\n{END}"
     p = pathlib.Path(path)
     try:
-        old = p.read_text()
+        with open(p, newline="") as f:
+            old = f.read()
     except FileNotFoundError:
         old = ""
-    if _has_block(old):
-        head, rest = old.split(BEGIN, 1)
-        new = head + block + rest.split(END, 1)[1].lstrip("\n")
+    span = _block_span(old)
+    if span:
+        new = old[:span[0]] + block + old[span[1]:]
     else:
-        new = (old.rstrip() + "\n\n" if old.strip() else "") + block
-    p.write_text(new)
+        sep = "\n" if old.endswith("\n") else "\n\n"
+        new = (old + sep if old.strip() else old) + block + "\n"
+    with open(p, "w", newline="") as f:
+        f.write(new)
     return len(block), len(old)
-
-
-def _j_dumps(events):
-    """Serialize metric events exactly as record() writes them."""
-    import json
-
-    return "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in events)
 
 
 # The whole word or its first letter. A first-letter match on any word read
@@ -219,6 +275,9 @@ def _check(command):
     version, or the files it describes. MemTrace (arXiv 2610.04838) checks
     recalled evidence against the current repository for the same reason.
     """
+    import shlex  # only checks need these; the hook path skips 3.5 ms
+    import subprocess
+
     try:
         argv = [os.path.expanduser(a) for a in shlex.split(command)]
         p = subprocess.run(argv, capture_output=True, text=True,
@@ -232,20 +291,39 @@ def _check(command):
     return True, p.stdout.strip()[:1000]
 
 
-def _run_check(command):
-    """The output of a check command, whether or not it ran cleanly."""
-    return _check(command)[1]
+def _check_state(confirmed, ok, now):
+    """Where a promoted fact's check stands.
+
+    confirmed: the command ran cleanly and printed the confirmed output.
+    changed: it ran cleanly and printed something else, or no output was
+    ever confirmed.
+    failing: it did not run cleanly; its error text confirms nothing.
+    """
+    if not ok:
+        return "failing"
+    return "confirmed" if now == confirmed else "changed"
 
 
 def _stale(ms):
-    """Promoted facts whose check output no longer matches, with the new output."""
-    return [(r, now) for r in ms.checked()
-            if (now := _run_check(r.check_cmd)) != r.check_out]
+    """Promoted facts whose check is not confirmed, as (row, output, state)."""
+    stale = []
+    for r in ms.checked():
+        ok, now = _check(r.check_cmd)
+        if (state := _check_state(r.check_out, ok, now)) != "confirmed":
+            stale.append((r, now, state))
+    return stale
 
 
-def _apply_stale(ms, row, now, answer):
-    """Act on one stale fact: keep records the new output as confirmed."""
+def _apply_stale(ms, row, now, state, answer):
+    """Act on one stale fact: keep confirms the new output.
+
+    A failing check confirms nothing, so keep leaves the fact as it was and
+    the inbox lists it again. Keep once stored the error text as the
+    confirmed output, which hid the fact until the command's output changed.
+    """
     if answer in ("k", "keep"):
+        if state == "failing":
+            return "kept; the check failed, so nothing was confirmed"
         if ms.set_check(row.seq, row.check_cmd, now):
             return "kept; check updated"
         return "already decided elsewhere"
@@ -268,6 +346,9 @@ def _refresh(ms):
         except (OSError, UnicodeDecodeError):
             old = ""
         if not _has_block(old):
+            if BEGIN in old or END in old:
+                print(f"naru: stopped updating {path}: it {MARKER_RULE}",
+                      file=sys.stderr)
             ms.forget_target(path)
             continue
         try:
@@ -288,6 +369,8 @@ def _show(ms, rows, run, at):
     --at, and a slice writes no receipt: it does not prove the row was read.
     A slice writes a `show_part` event that only the spill statistics count.
     """
+    import shlex
+
     run_flag = f" --run {shlex.quote(run)}" if run else ""
     shown, used = [], 0
     for i, r in enumerate(rows):
@@ -451,34 +534,79 @@ def _hook_file_has(doc, harness="codex", cwd="."):
     return False
 
 
+def _git_dir(path):
+    """The git directory and work tree root that hold `path`, or None.
+
+    A worktree or submodule has a `.git` file that names its git directory;
+    a worktree's `commondir` then names the directory that holds config.
+    """
+    here = pathlib.Path(path).resolve()
+    if not here.is_dir():
+        return None
+    for top in (here, *here.parents):
+        dot = top / ".git"
+        if dot.is_dir():
+            return dot, top
+        if dot.is_file():
+            text = dot.read_text()
+            if not text.startswith("gitdir:"):
+                return None
+            gitdir = (top / text[len("gitdir:"):].strip()).resolve()
+            common = gitdir / "commondir"
+            if common.is_file():
+                gitdir = (gitdir / common.read_text().strip()).resolve()
+            return gitdir, top
+    return None
+
+
+def _origin_url(config):
+    """The first url of remote "origin" in a git config file's text."""
+    section = False
+    for line in config.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            section = re.fullmatch(r'\[\s*remote\s+"origin"\s*\]', s, re.I) is not None
+        elif section and (m := re.match(r"url\s*=\s*(.*)", s, re.I)):
+            value = re.split(r"\s[#;]", m.group(1))[0].strip()
+            return value[1:-1] if value[:1] == value[-1:] == '"' else value
+    return ""
+
+
 def _repo_id(path):
     """Name the repository at `path` the same way on every workstation.
 
     The origin URL gives owner/name, which survives a different checkout
-    path. A repository without a remote falls back to its folder name.
+    path. A repository without a remote falls back to its folder name. The
+    config is read directly: running git cost 20 to 46 ms of every hook.
+    An insteadOf rewrite is not applied; it changes the host, not the
+    owner/name.
     """
-    def git(*args):
-        p = subprocess.run(["git", "-C", str(path), *args],
-                           capture_output=True, text=True)
-        return p.stdout.strip() if p.returncode == 0 else ""
-
-    url = git("remote", "get-url", "origin")
+    try:
+        found = _git_dir(path)
+        if found is None:
+            return None
+        gitdir, top = found
+        url = _origin_url((gitdir / "config").read_text())
+    except (OSError, UnicodeDecodeError):
+        return None
     if url:
         tail = url.rstrip("/").removesuffix(".git").replace(":", "/").split("/")
         if len(tail) >= 2 and tail[-2] and tail[-1]:
             return f"{tail[-2]}/{tail[-1]}"
-    top = git("rev-parse", "--show-toplevel")
-    return pathlib.Path(top).name if top else None
+    return top.name
 
 
 def _hook(event, ms, harness="codex"):
-    if not isinstance(event, dict) or event.get("hook_event_name") not in CODEX_EVENTS:
+    if (not isinstance(event, dict) or not isinstance(event.get("hook_event_name"), str)
+            or event["hook_event_name"] not in CODEX_EVENTS):
         return None
     session_id = _hook_session(event, harness)
     if session_id is None:
         return None
     event_name = event["hook_event_name"]
-    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else os.getcwd()
+    cwd = event.get("cwd")
+    if not isinstance(cwd, str) or "\0" in cwd:  # no path holds a NUL
+        cwd = os.getcwd()
     repo = _repo_id(cwd)
     repo_doc = ms.repo_doc(repo) if repo else ""
     doc = ms.doc()
@@ -487,6 +615,10 @@ def _hook(event, ms, harness="codex"):
     archive = ""
     if event_name == "UserPromptSubmit" and isinstance(event.get("prompt"), str):
         archive = _archive_section(ms.archive(event["prompt"], repo))
+        try:
+            ms.record_use(event["prompt"], datetime.now().date().isoformat())
+        except Exception:
+            pass  # a counting failure must not cost the session its context
     if (event_name == "UserPromptSubmit"
             and _hook_seen(ms, session_id, harness) == doc_hash):
         if not archive:
@@ -521,6 +653,136 @@ def _hook(event, ms, harness="codex"):
 
 
 ARCHIVE_CHARS = 1500  # three short claims; real prompts rarely need more
+# Claude Code shows the model only a 2,000-character preview of hook context
+# over 10,000 characters (ADR 0017). From 2026-11-20 to 2026-12-08 all 206
+# subagent deliveries went over it. The doc leaves room for the archive
+# section, the filing text, and a repository section (ADR 0021).
+HOOK_CHARS = 10_000
+DOC_BUDGET = HOOK_CHARS - ARCHIVE_CHARS - 1_500
+# A fact is judged on its last 30 days that had counted prompts: the span of
+# the replay in ADR 0021, which held 1,698 prompts.
+USE_DAYS = 30
+
+
+def _budget_note(ms):
+    """One line when the doc is over the budget, else ""."""
+    size = len(ms.doc())
+    if size <= DOC_BUDGET:
+        return ""
+    return (f"the doc is {size} chars, over the budget of {DOC_BUDGET}:"
+            " `naru compact` lists what to archive")
+
+
+def _compact_rank(ms, today):
+    """General facts old enough to judge, fewest counted prompts first.
+
+    Among equal counts the longest goes first, so the doc fits after the
+    fewest archives: a wrong archive costs more than a wrong keep (ADR 0021).
+    A fact filed after the window started has not had the whole window.
+    Returns the ranking, the prompts counted, the days in the window, and
+    whether the window holds USE_DAYS days.
+    """
+    counts, prompts, since, days = ms.uses(USE_DAYS)
+    since = since or today.isoformat()
+    facts = [r for r in ms.sql_query(
+        "SELECT seq, content, created_at FROM conversation_history"
+        " WHERE promoted=1 AND scope IS NULL AND kind IN ('claim','skill')")
+        if (r.created_at or "")[:10] <= since]
+    facts.sort(key=lambda r: (counts.get(r.seq, 0), -len(r.content), r.seq))
+    ready = days >= USE_DAYS
+    return [(r, counts.get(r.seq, 0)) for r in facts], prompts, days, ready
+
+
+def _compact_plan(ms, ranked, budget):
+    """The shortest prefix of `ranked` whose archive brings the doc under
+    `budget`, and the doc's size after it.
+
+    Each step renders the doc without the planned facts. An estimate from
+    each fact's own line missed headings, the Unresolved section and the
+    token count, and planned one archive too many in 85 of 20,000 random
+    stores.
+    """
+    plan, size = [], len(ms.doc())
+    for row, uses in ranked:
+        if size <= budget:
+            break
+        plan.append((row, uses))
+        size = len(ms.doc(without={r.seq for r, _ in plan}))
+    return plan, size
+
+
+def _compact(ms, args):
+    apply = "--apply" in args
+    if apply:
+        args.remove("--apply")
+    try:
+        budget = int(_opt(args, "--budget", str(DOC_BUDGET)))
+        if budget <= 0 or args:
+            raise ValueError
+    except ValueError:
+        print("usage: naru compact [--budget CHARS] [--apply]", file=sys.stderr)
+        return 2
+    size = len(ms.doc())
+    if size <= budget:
+        print(f"doc is {size} chars, within the budget of {budget}")
+        return 0
+    ranked, prompts, days, ready = _compact_rank(ms, datetime.now().date())
+    plan, after = _compact_plan(ms, ranked, budget)
+    print(f"doc is {size} chars, over the budget of {budget}. "
+          f"{prompts} prompts counted on the last {days} days that had any.")
+    if not ready:
+        print(f"Prompts were counted on {days} of the {USE_DAYS} days needed,"
+              " so a low count is not yet evidence.")
+    if not plan:
+        print("No fact was filed before the counting window, so none can be judged.")
+        return 1
+    if apply:
+        if not ready:
+            print(f"--apply refused until prompts were counted on {USE_DAYS} days",
+                  file=sys.stderr)
+            return 1
+        # A counted prompt is evidence that a fact is in use, and a wrong
+        # archive costs more than a wrong keep, so only a person archives a
+        # used fact. On real data the plan reached facts used 13 times.
+        done = [r.seq for r, uses in plan
+                if uses == 0 and _decide(ms, r.seq, False, expect=1)]
+        now = len(ms.doc())
+        # Verdicts are columns, so this line is the only record of which
+        # archives no person made (the same rule as triage, ADR 0020).
+        metrics.record("compact", archived=done, budget=budget, before=size, after=now)
+        print(f"archived {len(done)} unused fact(s)"
+              + (f": seq {', '.join(map(str, done))}" if done else "")
+              + f". The doc is now {now} chars. `naru search` still finds them;"
+              " to restore one, file it again with `naru claim` and promote it.")
+        if now > budget:
+            print("Still over the budget: run `naru compact` on a terminal to decide"
+                  " the facts that were used.")
+        return 0
+    if not sys.stdin.isatty():
+        for r, uses in plan:
+            print(f"  seq {r.seq} · {uses} prompts · {len(r.content)} chars ·"
+                  f" {_oneline(r.content)[:90]}")
+        print(f"Archiving these {len(plan)} leaves about {after} chars. Nothing was"
+              " archived: run this on a terminal to decide each one, or pass --apply.")
+        return 0
+    for r, uses in ranked:
+        if size <= budget:
+            break
+        print(f"seq {r.seq} · {uses} prompts · {len(r.content)} chars\n"
+              f"  + {r.content.strip()}")
+        try:
+            ans = input("  archive / keep ? ").strip().lower()
+        except EOFError:
+            print("\n(no input — nothing more decided)")
+            break
+        if ans in ("a", "archive"):
+            print("  archived\n" if _decide(ms, r.seq, False, expect=1)
+                  else "  already decided elsewhere\n")
+            size = len(ms.doc())
+        else:
+            print("  kept\n")
+    print(f"doc is {size} chars; the budget is {budget}")
+    return 0
 
 
 def _archive_section(hits):
@@ -636,30 +898,11 @@ def main(argv):
                 print("--repo needs a git repository in the current folder", file=sys.stderr)
                 return 2
         text = " ".join(args).strip() or sys.stdin.read().strip()
-        if not text:
-            print(f'need text: naru {cmd} "<text>" [--key k]', file=sys.stderr)
+        try:
+            lo, hi, base_seq = _claim_values(cmd, text, run, source, base)
+        except ValueError as e:
+            print(e, file=sys.stderr)
             return 2
-        size = len(text.encode())
-        if size > CLAIM_BYTES:
-            print(
-                f"too long: {size} bytes, limit {CLAIM_BYTES}. State one lasting"
-                " fact and compress it. Accented characters cost 2 bytes.",
-                file=sys.stderr,
-            )
-            return 2
-        if bool(run) != bool(source):
-            print("--run and --source LO:HI must be used together", file=sys.stderr)
-            return 2
-        if source:
-            try:
-                lo, hi = (int(x) for x in source.split(":", 1))
-                if lo > hi:
-                    raise ValueError
-            except ValueError:
-                print("--source must be LO:HI with LO <= HI", file=sys.stderr)
-                return 2
-        else:
-            lo = hi = None
         if source and not metrics.opened(ms.store_id, run, lo, hi):
             cited = f"seq {lo}" if lo == hi else f"seq {lo}-{hi}"
             print(
@@ -668,13 +911,7 @@ def main(argv):
                 file=sys.stderr,
             )
             return 2
-        if base:
-            try:
-                base_seq = int(base)
-            except ValueError:
-                print("--base must be an integer", file=sys.stderr)
-                return 2
-        else:
+        if base_seq is None:
             base_seq = ms.doc_version()
         try:
             seq = ms.append(
@@ -694,7 +931,7 @@ def main(argv):
         yes = "--yes" in args
         if yes:
             args.remove("--yes")
-        if not args or not args[0].isdigit():
+        if not args or not args[0].isdecimal():
             print(f"need a seq: naru {cmd} 12", file=sys.stderr)
             return 2
         # A speed bump, NOT a security boundary. An agent that can run this CLI
@@ -726,6 +963,8 @@ def main(argv):
             elif row.check_cmd:
                 print(f"  check failed, so no output is confirmed: {row.check_cmd}\n"
                       "  `naru inbox` lists the fact as stale until you keep or drop it")
+            if note := _budget_note(ms):
+                print(f"  {note}")
 
     elif cmd == "inbox":
         pend, stale = ms.pending(), _stale(ms)
@@ -762,26 +1001,28 @@ def main(argv):
                 print("\n(no input — nothing decided)")
                 return 0
             print("  " + _apply(ms, c.seq, ans) + "\n")
-        for i, (c, now) in enumerate(stale, 1):
+        for i, (c, now, state) in enumerate(stale, 1):
             print(f"[stale {i}/{len(stale)}] {c.kind} seq {c.seq}"
                   + (f" · key: {c.topic_key}" if c.topic_key else "")
                   + (f" · repo: {c.scope}" if c.scope else ""))
             print(f"  + {c.content.strip()}")
             was = "(never confirmed)" if c.check_out is None else c.check_out
-            print(f"  check: {c.check_cmd}\n  was: {was}\n  now: {now}")
+            print(f"  check {state}: {c.check_cmd}\n  was: {was}\n  now: {now}")
             try:
                 ans = input("  keep / drop / skip ? ").strip().lower()
             except EOFError:
                 print("\n(no input — nothing decided)")
                 return 0
-            print("  " + _apply_stale(ms, c, now, ans) + "\n")
+            print("  " + _apply_stale(ms, c, now, state, ans) + "\n")
+        if note := _budget_note(ms):
+            print(note)
 
     elif cmd == "check":
         args = list(args)
         yes = "--yes" in args
         if yes:
             args.remove("--yes")
-        if len(args) != 2 or not args[0].isdigit():
+        if len(args) != 2 or not args[0].isdecimal():
             print('need a seq and a command: naru check 12 "codex --version"',
                   file=sys.stderr)
             return 2
@@ -817,7 +1058,12 @@ def main(argv):
                 print(f"inject: folder {folder} does not exist; create it or fix the path",
                       file=sys.stderr)
                 return 2
-            wrote, had = _splice(args[0], text)
+            try:
+                wrote, had = _splice(args[0], text)
+            except MarkerError:
+                print(f"inject: {args[0]} {MARKER_RULE}; fix the markers or remove"
+                      " both", file=sys.stderr)
+                return 2
             ms.remember_target(os.path.realpath(args[0]))
             print(
                 f"wrote {wrote} chars into {args[0]}"
@@ -830,10 +1076,10 @@ def main(argv):
         if not args:
             print("need a query", file=sys.stderr)
             return 2
-        k = int(args[-1]) if len(args) > 1 and args[-1].isdigit() else 8
+        k = int(args[-1]) if len(args) > 1 and args[-1].isdecimal() else 8
         q = (
             " ".join(args[:-1])
-            if len(args) > 1 and args[-1].isdigit()
+            if len(args) > 1 and args[-1].isdecimal()
             else " ".join(args)
         )
         hits = ms.search(q, k=k)
@@ -882,7 +1128,7 @@ def main(argv):
         _show(ms, rows, run, at)
 
     elif cmd == "prune":
-        days = int(args[0]) if args and args[0].isdigit() else 30
+        days = int(args[0]) if args and args[0].isdecimal() else 30
         dry = "--dry-run" in args or "-n" in args
         cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
         n_doomed, b_doomed, n_kept = ms.prune_preview(cutoff)
@@ -896,25 +1142,20 @@ def main(argv):
             return 0
         removed = ms.prune(cutoff)
         print(f"  removed {removed} rows, index cleaned, database vacuumed")
-        # Metrics age out with the rows they describe. This is also the ONE
-        # place the file is size-capped: record() used to trim in-line, which
-        # raced across parallel hook processes and dropped new events.
-        kept_ev = [e for e in metrics.read() if e.get("t", "") >= cutoff]
-        while len(_j_dumps(kept_ev)) > metrics.MAX_BYTES:
-            kept_ev = kept_ev[len(kept_ev) // 4 :]
-        try:
-            metrics.PATH.write_text(_j_dumps(kept_ev))
-            print(f"  metrics trimmed to {len(kept_ev)} event(s)")
-        except OSError:
-            pass
+        # Metrics age out with the rows they describe.
+        if (n := metrics.trim(cutoff)) is not None:
+            print(f"  metrics trimmed to {n} event(s)")
 
     elif cmd == "stats":
-        days = int(args[0]) if args and args[0].isdigit() else None
+        days = int(args[0]) if args and args[0].isdecimal() else None
         # One owner for the threshold. Re-reading the env with a different
         # default made `stats` advise against a number the hook never used.
         from hook_spill import THRESHOLD
 
         print("\n".join(metrics.report(days=days, threshold=THRESHOLD)))
+
+    elif cmd == "compact":
+        return _compact(ms, list(args))
 
     elif cmd == "gc":
         n, freed = ms.gc_blobs()
@@ -1326,6 +1567,8 @@ def _demo(real_stdin):
     # it only for a session inside that repository.
     widget = DB.parent / "widget"
     (widget / "src").mkdir(parents=True)
+    import subprocess
+
     git = lambda *a: subprocess.run(["git", "-C", str(widget), *a], check=True,
                                     capture_output=True)
     git("init", "-q")
@@ -1333,6 +1576,34 @@ def _demo(real_stdin):
     assert _repo_id(widget / "src") == "acme/widget", "an ssh remote lost its owner"
     git("remote", "set-url", "origin", "https://github.com/acme/widget.git")
     assert _repo_id(widget) == "acme/widget"
+    # The id is read from the config file, also through a worktree's .git file.
+    git("-c", "user.name=n", "-c", "user.email=n@x", "-c", "core.hooksPath=/dev/null",
+        "commit", "-q", "--allow-empty", "-m", "x")
+    git("worktree", "add", "-q", "--detach", str(DB.parent / "widget-wt"))
+    assert _repo_id(DB.parent / "widget-wt") == "acme/widget", "a worktree lost its id"
+    odd = DB.parent / "odd" / "deep"
+    odd.mkdir(parents=True)
+    (odd.parent / ".git").mkdir()
+    (odd.parent / ".git" / "config").write_text(
+        '[remote "upstream"]\n\turl = git@host:other/wrong.git\n'
+        '[Remote "origin"]\n\tURL = "git@host:acme/odd.git" ; mirror\n')
+    assert _repo_id(odd) == "acme/odd", _repo_id(odd)
+    (odd.parent / ".git" / "config").write_text("[core]\n\tbare = false\n")
+    assert _repo_id(odd) == "odd", "a repository without a remote lost its folder name"
+    assert _repo_id(DB.parent / "no-such-folder") is None
+    # The hook path never imports the modules only checks and tests need.
+    probe = subprocess.run(
+        [sys.executable, "-B", "-c",
+         "import io, json, sys; sys.argv = ['naru', 'claude-hook'];"
+         f"sys.path.insert(0, {str(pathlib.Path(__file__).resolve().parent)!r});"
+         "import naru; sys.stdin = io.StringIO(json.dumps({'hook_event_name':"
+         " 'UserPromptSubmit', 'session_id': 's', 'prompt': 'hi'}));"
+         "naru.main(['claude-hook']);"
+         "print(sorted({'subprocess', 'shlex', 'tempfile'} & set(sys.modules)),"
+         " file=sys.stderr)"],
+        capture_output=True, text=True, cwd=widget,
+        env=dict(os.environ, NARU_DB=str(DB), NARU_METRICS=str(metrics.PATH)))
+    assert probe.stderr.strip().endswith("[]"), probe.stderr
     here = os.getcwd()
     os.chdir(DB.parent)
     assert main(["claim", "Widget fact.", "--key", "widget", "--repo"]) == 2, (
@@ -1429,7 +1700,7 @@ def _demo(real_stdin):
     assert _stale(store()) == []
     version.write_text("2.0\n")
     stale = _stale(store())
-    assert [(r.seq, now) for r, now in stale] == [(fact, "2.0")], "a changed check was missed"
+    assert [(r.seq, now) for r, now, _ in stale] == [(fact, "2.0")], "a changed check was missed"
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         main(["inbox"])
@@ -1463,7 +1734,7 @@ def _demo(real_stdin):
     assert [r.check_out for r in store().checked()] == [None], (
         "a failed check became the confirmed baseline"
     )
-    assert [r.seq for r, _ in _stale(store())] == [broken], "an unconfirmed fact left the inbox"
+    assert [r.seq for r, *_ in _stale(store())] == [broken], "an unconfirmed fact left the inbox"
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         main(["inbox"])
@@ -1472,13 +1743,22 @@ def _demo(real_stdin):
         "a failing command was attached as a confirmed check"
     )
     # A stale answer acts only on a fact that is still promoted.
-    row, now = _stale(store())[0]
+    row, now, state = _stale(store())[0]
+    assert state == "failing" and now.startswith("exit 1"), (state, now)
+    assert _apply_stale(store(), row, now, state, "k").startswith("kept; the check failed")
+    assert [r.check_out for r in store().checked()] == [None], (
+        "keeping a fact stored a failed check as its baseline"
+    )
+    assert [r.seq for r, *_ in _stale(store())] == [broken], "keep hid an unconfirmed fact"
+    # A store from before this rule can hold an error text as the baseline.
+    assert store().set_check(broken, row.check_cmd, now)
+    assert [r.seq for r, *_ in _stale(store())] == [broken], "an old error baseline hid a fact"
     assert store().reject(broken) == 1
-    assert _apply_stale(store(), row, now, "d") == "already decided elsewhere", (
+    assert _apply_stale(store(), row, now, state, "d") == "already decided elsewhere", (
         "a stale drop undid a rejection"
     )
-    assert _apply_stale(store(), row, now, "k") == "already decided elsewhere"
-    assert _apply_stale(store(), row, now, "delete") == "skipped"
+    assert _apply_stale(store(), row, "1.0", "changed", "k") == "already decided elsewhere"
+    assert _apply_stale(store(), row, now, state, "delete") == "skipped"
 
     # An inbox answer is the whole word or its first letter, and it applies
     # only to a claim that is still pending.
@@ -1520,12 +1800,53 @@ def _demo(real_stdin):
     store().forget_target(os.path.realpath(locked_file))
     assert main(["drop", str(after), "--yes"]) == 0
 
-    assert _run_check("definitely-not-a-command-xyz").startswith("failed")
-    assert _run_check(f"cat {DB.parent / 'missing'}").startswith("exit 1")
+    # A lone begin marker is not a block, and inject refuses it rather than
+    # appending a second one.
+    lone = DB.parent / "lone.md"
+    lone.write_text(f"mine\n{BEGIN}\nKEEP\n")
+    with contextlib.redirect_stderr(io.StringIO()):
+        assert main(["inject", str(lone)]) == 2, "inject appended after a lone marker"
+    assert lone.read_text() == f"mine\n{BEGIN}\nKEEP\n"
+    # A file an older Naru left with a stray marker before its block is left
+    # alone by a refresh: splitting at the stray marker deleted KEEP.
+    stray = DB.parent / "stray.md"
+    stray_text = f"mine\n{BEGIN}\nKEEP\n\n{BEGIN}\nold doc\n{END}\n"
+    stray.write_text(stray_text)
+    store().remember_target(os.path.realpath(stray))
+    assert main(["claim", "Fact after a stray marker.", "--key", "stray.marker"]) == 0
+    after = store().pending()[-1].seq
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert main(["promote", str(after), "--yes"]) == 0
+    assert stray.read_text() == stray_text, "a refresh rewrote a file with a stray marker"
+    assert "stopped updating" in err.getvalue(), "a file was dropped without a word"
+    assert os.path.realpath(stray) not in store().inject_targets()
+    assert main(["drop", str(after), "--yes"]) == 0
+    # Everything outside the markers stays byte for byte: CRLF line endings
+    # and trailing blank lines included, on the first inject and the next.
+    crlf = DB.parent / "crlf.md"
+    crlf.write_bytes(b"one\r\ntwo  \r\n\r\n")
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert main(["inject", str(crlf)]) == 0
+        first = crlf.read_bytes()
+        assert main(["inject", str(crlf)]) == 0
+    assert first.startswith(b"one\r\ntwo  \r\n\r\n"), first[:40]
+    assert crlf.read_bytes() == first, "a second inject changed the file"
+    tail = DB.parent / "tail.md"
+    tail.write_text(f"head\n{BEGIN}\nold\n{END}\n\n\nfoot  \n")
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert main(["inject", str(tail)]) == 0
+    body = tail.read_text()
+    assert body.startswith(f"head\n{BEGIN}\n") and body.endswith(f"{END}\n\n\nfoot  \n"), body
+    for path in (crlf, tail):
+        store().forget_target(os.path.realpath(path))
+
+    assert _check("definitely-not-a-command-xyz")[1].startswith("failed")
+    assert _check(f"cat {DB.parent / 'missing'}")[1].startswith("exit 1")
     saved_check_seconds = CHECK_SECONDS
     globals()["CHECK_SECONDS"] = 1
     try:
-        assert _run_check("sleep 5") == "timed out after 1s", "a hung check blocked"
+        assert _check("sleep 5")[1] == "timed out after 1s", "a hung check blocked"
     finally:
         globals()["CHECK_SECONDS"] = saved_check_seconds
 
@@ -1597,6 +1918,15 @@ def _demo(real_stdin):
     assert main(["claim", "partial", "--run", trace_run]) == 2
     assert main(["claim", "partial", "--source", f"{reply}:{observation}"]) == 2
     assert main(["claim", "bad", "--run", trace_run, "--source", "4:nope"]) == 2
+    for source, base, said in (("4:nope", None, "LO <= HI"), ("5:3", None, "LO <= HI"),
+                               ("3:5", "x", "--base"), (None, None, "together")):
+        try:
+            _claim_values("claim", "text", trace_run if source else "run", source, base)
+        except ValueError as e:
+            assert said in str(e), (source, base, e)
+        else:
+            raise AssertionError(f"claim values {source!r} {base!r} were accepted")
+    assert _claim_values("claim", "text", "r", "3:5", "7") == (3, 5, 7)
     assert main(["claim", "wrong run", "--run", "wrong", "--source", f"{reply}:{observation}"]) == 2
     assert main(["claim", "bad", "--base", "nope"]) == 2
     assert main(["claim", "missing", "--key"]) == 2
@@ -1678,7 +2008,132 @@ def _demo(real_stdin):
     # `claim` with no text and no stdin is an error, not a block
     assert main(["claim"]) == 2
 
+    _demo_compact(codex_home)
     print("ok — naru checks passed")
+
+
+def _demo_compact(codex_home):
+    """The prompt hook counts uses; compact archives the least-used old facts
+    until the doc fits, and acts on its own only with a full window (ADR 0021)."""
+    old = (datetime.now() - timedelta(days=USE_DAYS * 3)).isoformat(timespec="seconds")
+
+    def fact(text, key, backdate=True):
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert main(["claim", text, "--key", key]) == 0
+            seq = store().pending()[-1].seq
+            assert main(["promote", str(seq), "--yes"]) == 0
+        if backdate:
+            ms = store()
+            ms.db.execute("UPDATE conversation_history SET created_at=? WHERE seq=?",
+                          (old, seq))
+            ms.db.commit()
+        return seq
+
+    def run(*args, stdin=""):
+        buf, real = io.StringIO(), sys.stdin
+        sys.stdin = stdin if not isinstance(stdin, str) else io.StringIO(stdin)
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                code = main(["compact", *args])
+        finally:
+            sys.stdin = real
+        return code, buf.getvalue()
+
+    def verdict(seq):
+        return store().sql_query(
+            "SELECT promoted FROM conversation_history WHERE seq=?", (seq,))[0].promoted
+
+    # The used fact is the longest, so a ranking by length alone picks it.
+    used = fact("Kubectl rollout status hangs on paused deployments; run kubectl rollout"
+                " resume first, then wait.", "kube")
+    long_unused = fact("Heliograph calibration needs the brass tripod and a clear horizon.",
+                       "helio")
+    short_unused = fact("Teletype ribbons fade.", "teletype")
+    fresh = fact("Zeppelin mooring masts need a winch crew.", "zeppelin", backdate=False)
+
+    prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "compact-session",
+              "cwd": str(DB.parent), "prompt": "kubectl rollout status hangs on a paused one"}
+    today = datetime.now().date().isoformat()
+    before = store().uses(USE_DAYS)[1]
+    _hook(prompt, store())
+    counts, prompts, since, days = store().uses(USE_DAYS)
+    assert counts.get(used) == 1 and prompts == before + 1, (counts, prompts, before)
+    assert since == today and days == 1, (since, days)
+
+    budget = str(len(store().doc(without={long_unused})))
+    assert run("--budget", "999999")[0] == 0
+    assert run("--budget", "0")[0] == 2 and run("--bogus")[0] == 2
+    code, out = run("--budget", budget, "--apply")
+    assert code == 1 and "refused" in out, "compact archived on less than a full window"
+    assert verdict(long_unused) == 1
+
+    # Counting on one day long ago and then today, as after a holiday, is
+    # two days with prompts, not a full window.
+    def counted(*ago):
+        ms = store()
+        ms.db.executemany(
+            "INSERT OR IGNORE INTO fact_use(day, seq, n) VALUES(?, 0, 1)",
+            [((datetime.now() - timedelta(days=d)).date().isoformat(),) for d in ago])
+        ms.db.commit()
+
+    counted(USE_DAYS * 2)
+    code, out = run("--budget", budget, "--apply")
+    assert code == 1 and "refused" in out, "compact applied after a holiday in counting"
+    assert verdict(long_unused) == 1
+    counted(*range(1, USE_DAYS))
+    code, out = run("--budget", budget)
+    assert code == 0 and f"seq {long_unused} " in out and f"seq {used} " not in out, out
+    assert verdict(long_unused) == 1, "a dry run archived a fact"
+
+    code, out = run("--budget", budget, "--apply")
+    assert code == 0, out
+    assert verdict(long_unused) == -1, "compact did not archive, or rejected"
+    assert {verdict(s) for s in (used, short_unused, fresh)} == {1}, (
+        "compact archived more than the doc needed, a used fact, or a new one"
+    )
+    assert "Heliograph" not in (codex_home / "AGENTS.md").read_text(), (
+        "compact left an archived fact in an injected file"
+    )
+    assert any(e["e"] == "compact" and e["archived"] == [long_unused]
+               for e in metrics.read()), "an automatic archive left no record"
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    ranked = [r.seq for r, _ in _compact_rank(store(), datetime.now().date())[0]]
+    assert ranked.index(short_unused) < ranked.index(used), "a used fact ranked first"
+    # The plan measures the rendered doc. Archiving one of two facts under a
+    # key also removes the key's Unresolved block, which a per-line estimate
+    # missed, so it planned the second archive as well.
+    mem = MemorySurface(":memory:")
+    rows = {}
+    for text, key in (("Rival one.", "dup"), ("Rival two.", "dup"), ("Other fact.", "other")):
+        rows[text] = mem.append("agent", text, kind="claim", topic_key=key)
+        mem.decide(rows[text], True)
+    by_seq = {r.seq: r for r in mem.sql_query("SELECT * FROM conversation_history")}
+    plan_in = [(by_seq[rows["Rival one."]], 0), (by_seq[rows["Other fact."]], 0)]
+    fits = len(mem.doc(without={rows["Rival one."]}))
+    plan, after = _compact_plan(mem, plan_in, fits)
+    assert [r.seq for r, _ in plan] == [rows["Rival one."]] and after == fits, (plan, after)
+    mem.close()
+    assert fresh not in ranked, "a fact newer than the window was judged"
+    kept = ranked[:ranked.index(used)]
+    answers = "keep\n" * len(kept) + "archive\n"
+    budget = str(len(store().doc()) - 1)
+    code, out = run("--budget", budget, stdin=Terminal(answers))
+    assert code == 0 and verdict(used) == -1, out
+    assert {verdict(s) for s in (*kept, fresh)} == {1}, "a kept fact was archived"
+    assert out.count("archive / keep ?") == len(kept) + 1, "compact asked after the doc fit"
+
+    # Over a budget it cannot reach, --apply archives only unused facts.
+    used2 = fact("Grafana panel JSON loses its datasource uid on import; set it by hand.",
+                 "grafana")
+    _hook({**prompt, "prompt": "grafana panel lost its datasource uid"}, store())
+    code, out = run("--budget", "1", "--apply")
+    assert code == 0 and "Still over the budget" in out, out
+    assert verdict(used2) == 1, "an automatic compact archived a used fact"
+    assert verdict(short_unused) == -1, out
 
 
 if __name__ == "__main__":

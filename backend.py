@@ -571,16 +571,17 @@ def measure_floor(model=None, backend=None, command=None):
         if not b.reports_tokens:
             return None
         result = b("Reply with one word: ok", system="You reply in one word.")
-        # `calls` only advances when usage was actually recorded. A nonzero
-        # exit, unparseable JSON, a timeout, expired auth or a rate limit all
-        # leave it at zero — and `// max(1, 0)` used to turn that into a
-        # confident 0.
+        # A nonzero exit, unparseable JSON, a timeout, expired auth or a rate
+        # limit leave no usage, and `// max(1, 0)` used to turn that into a
+        # confident 0. A reply without a usage field still counts as a call
+        # with zero tokens, so the test is the billed input, not the call
+        # count: no CLI bills zero input for a prompt.
         #
         # `call_retries`: a failed attempt that the retry recovered from still
         # went through `Usage.add`, usually with no input tokens. Averaging it
         # in halved the floor, which is a wrong number that looks measured.
         failed = b.usage.errors or b.usage.call_retries
-        if not result or failed or not b.usage.calls:
+        if not result or failed or not b.usage.billed_input:
             return None
         return b.usage.billed_input // b.usage.calls
     finally:

@@ -310,6 +310,26 @@ Naru runs the check when you approve the fact and saves its output. Each
 `[stale]`, and you keep it or retire it. A check runs without a shell, from your
 home folder, for at most 10 seconds.
 
+### Keep the doc small
+
+Above 10,000 characters of hook context, Claude Code shows the model only a
+2,000-character preview, so a doc that keeps growing stops reaching your
+agents. Naru aims for 7,000 characters, and `promote` and `inbox` say when the
+doc is over that. On each prompt, the hooks count which approved facts the
+prompt touches. They store the counts, never the prompt text.
+
+```bash
+naru compact              # list the least-used facts; on a terminal, decide each
+naru compact --apply      # archive the listed facts that no prompt touched
+```
+
+`compact` lists the fewest facts that make the doc fit, least used first.
+`--apply` waits until prompts were counted on 30 days, archives only facts
+that no prompt touched, and records each run in the metrics file. An archived
+fact still comes back as a lead. To approve it again, file it again with
+`naru claim`. You can run `naru compact --apply` from cron or a session-end
+hook. See [ADR 0021](docs/adr/0021-keep-the-doc-under-the-hook-cap.md).
+
 ### See pending claims in your status line
 
 Pending claims wait until you run `naru inbox`, and nothing reminds you.
@@ -354,6 +374,7 @@ yet.
 | `naru stats [DAYS]`                     | Show spill and recovery counts.                |
 | `naru prune [DAYS] [--dry-run]`         | Delete old pending claims and log rows.        |
 | `naru gc`                               | Remove orphaned blobs from this store.         |
+| `naru compact [--budget N] [--apply]`   | Archive the least-used facts to fit the doc.   |
 | `naru claude-hook`, `naru codex-hook`   | Hook commands. Claude Code and Codex run them. |
 
 Everything lives in `~/.naru/log.db`. Set `NARU_DB` to use another file.
@@ -467,6 +488,7 @@ python3 backend.py --selfcheck && python3 bench.py --selfcheck
 python3 beam.py --selfcheck && python3 regrade.py --selfcheck
 python3 curation_probe.py --selfcheck && python3 triage_probe.py --selfcheck
 python3 test_mutations.py   # breaks the code on purpose; the checks must fail
+python3 test_properties.py  # random inputs for each fixed bug class
 ```
 
 Some checks print error messages that they trigger on purpose. A check passed

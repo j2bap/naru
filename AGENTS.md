@@ -23,6 +23,7 @@ python3 beam.py --selfcheck && python3 regrade.py --selfcheck
 python3 context_policy.py && python3 jev.py   # not in CI
 python3 experiment.py --selfcheck               # not in CI
 python3 test_mutations.py   # breaks the code on purpose; checks must fail
+python3 test_properties.py  # each fixed bug class as a property; NARU_PROP_SEED varies it
 python3 backend.py    # live: 2 cheap calls, prints the harness token floor
 python3 test_judge.py # live: judge regression cases
 ```
@@ -210,6 +211,22 @@ only path where a model changes a verdict:
   read from a replay with the same model and example count.
 - **Every automatic archive is recorded** as a `triage` metrics line. Verdicts
   are columns, so nothing else says which archives no person made.
+
+`naru compact` keeps the general doc under `DOC_BUDGET`, derived from Claude
+Code's 10,000-character hook cap (ADR 0021):
+
+- **It archives and nothing else.** A rejected fact leaves archive search,
+  and an archived one can come back as a lead.
+- **`--apply` archives only facts with no counted prompt**, and refuses until
+  the window holds `USE_DAYS` days that had counted prompts. On real data the
+  full plan reached facts used 13 times. Calendar days let a holiday in
+  counting make every fact look unused.
+- **An archive has no undo.** `decide(keep=True)` promotes only pending
+  claims (ADR 0005), so the restore path is to file the fact again.
+- **Every automatic archive is recorded** as a `compact` metrics line, for the
+  same reason as `triage`.
+- **A counting failure never stops the hook.** `record_use` runs in its own
+  `try`, because the hook's outer handler drops the whole delivery.
 
 `naru inject <path>` is the whole harness integration. Do not add a per-harness
 plugin API — anything that runs a shell command is already supported (ADR 0004).

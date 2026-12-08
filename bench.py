@@ -1643,6 +1643,9 @@ def demo():
     for hostile in ("kayak AND NOT leaks", "kayak OR sold", "", "   "):
         rag_context(ms, hostile, 3)
     assert "kayak" in rag_context(ms, "kayak AND NOT leaks", 3)
+    # ms.search reads NOT between two words as an operator; question text
+    # must stay words, or the session the question asks about drops out.
+    assert "leaks" in rag_context(ms, "kayak NOT leaks", 3), "an operator dropped a session"
     assert rag_context(ms, "   ", 3) == ""
 
     ranked = [h["seq"] for h in ms.search("kayak", k=3)]

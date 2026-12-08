@@ -13,6 +13,7 @@ python3 backend.py --selfcheck && python3 bench.py --selfcheck
 python3 beam.py --selfcheck && python3 regrade.py --selfcheck
 python3 curation_probe.py --selfcheck
 python3 test_mutations.py
+python3 test_properties.py
 ```
 
 All of it is offline. CI runs the same set on 3.11 and 3.13.

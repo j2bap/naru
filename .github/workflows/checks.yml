@@ -38,3 +38,4 @@ jobs:
       - run: python curation_probe.py --selfcheck
       - run: python triage_probe.py --selfcheck
       - run: python test_mutations.py
+      - run: python test_properties.py
